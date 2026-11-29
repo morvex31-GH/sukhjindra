@@ -9,6 +9,63 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=Syne:wght@700;800;900&display=swap" rel="stylesheet">
 
+  <script>
+    /* Instant first load: the server embeds the initial data in #sgi-admin-boot.
+       The FIRST matching GET of each endpoint is answered from it. Later calls
+       (Auto-Sync, reloads after edits) and all POST/PUT/DELETE go to the server. */
+    (function () {
+      const ROUTES = {
+        '/api/admin/profile': 'profile',
+        '/api/admin/stats': 'stats',
+        '/api/leads': 'leads',
+        '/api/admin/notices': 'notices',
+        '/api/admin/programs': 'programs',
+        '/api/admin/content': 'content',
+        '/api/admin/events': 'events',
+        '/api/admin/staff': 'staff'
+      };
+      const MAX_AGE_MS = 60000; // a tab first opened later than this fetches fresh data
+      const loadedAt = Date.now();
+      const networkFetch = window.fetch.bind(window);
+      let boot; // read lazily: the data tag is parsed after this script
+
+      function readBoot() {
+        if (boot !== undefined) return boot;
+        const node = document.getElementById('sgi-admin-boot');
+        if (!node) return null;
+        try { boot = JSON.parse(node.textContent); } catch (_) { boot = null; }
+        node.remove();
+        return boot;
+      }
+
+      window.fetch = function (input, init) {
+        try {
+          const isRequest = typeof Request !== 'undefined' && input instanceof Request;
+          const method = ((init && init.method) || (isRequest ? input.method : 'GET')).toUpperCase();
+          const data = readBoot();
+          if (method !== 'GET') {
+            boot = null; // something is changing: never serve preloaded data again
+          } else if (data && Date.now() - loadedAt < MAX_AGE_MS) {
+            const url = new URL(isRequest ? input.url : String(input), window.location.href);
+            const key = ROUTES[url.pathname];
+            // Only the cache-buster "_" is allowed; e.g. ?branch= must reach the server.
+            const plain = Array.from(url.searchParams.keys()).every(k => k === '_');
+            if (url.origin === window.location.origin && plain && key &&
+                Object.prototype.hasOwnProperty.call(data, key)) {
+              const body = JSON.stringify(data[key]);
+              delete data[key];
+              return Promise.resolve(new Response(body, {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' }
+              }));
+            }
+          }
+        } catch (_) { /* fall through to the network */ }
+        return networkFetch(input, init);
+      };
+    })();
+  </script>
+
   <style>
     :root {
       /* ---- Fixed tokens (same in light & dark) ---- */

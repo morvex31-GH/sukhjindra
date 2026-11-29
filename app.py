@@ -7,6 +7,7 @@ Run: python app.py
 """
 
 from flask import Flask, request, jsonify, send_from_directory, send_file, abort, Response, session, redirect, url_for, make_response
+from flask_compress import Compress
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 import sqlite3
@@ -22,6 +23,8 @@ import uuid
 import json
 import mimetypes
 import logging
+import threading
+import time
 from datetime import datetime
 from functools import wraps
 
@@ -41,27 +44,26 @@ for _d in (UPLOAD_NOTICES_DIR, UPLOAD_AVATARS_DIR):   # legacy folders only; fil
 # served by the whitelisted route at the bottom of this file instead.
 app = Flask(__name__, static_folder=None)
 
-# ---- Persistence / deployment configuration (all via environment variables) ----
-#   DATABASE_URL            -> PostgreSQL connection string (Neon / Supabase / Render PG).
-#                              When set, ALL data lives in Postgres and survives restarts,
-#                              redeploys, sleep, and host changes.
-#   REQUIRE_PERSISTENT_DB=1 -> refuse to start without DATABASE_URL (prevents silently
-#                              running on a wipeable local SQLite file in production).
-#   SECRET_KEY              -> stable session-signing key (keeps admins logged in across restarts).
-#   ADMIN_INITIAL_PASSWORD  -> password for the first-ever 'admin' account (only used once).
-#   COOKIE_SECURE=1         -> mark the session cookie HTTPS-only (recommended in production).
-
 app.config['SESSION_PERMANENT'] = False
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 app.config['SESSION_COOKIE_SECURE'] = os.environ.get("COOKIE_SECURE", "").strip() == "1"
-app.config['MAX_CONTENT_LENGTH'] = 100 * 1024 * 1024  # 100 MB per request (an Events post can carry up to 20 photos)
+app.config['MAX_CONTENT_LENGTH'] = 100 * 1024 * 1024  # 100 MB per request
+
+# Gzip text responses (HTML, CSS, JS, JSON). Level 5 is a good size/CPU trade-off
+# on a small instance; images and PDFs are not recompressed.
+app.config['COMPRESS_ALGORITHM'] = 'gzip'
+app.config['COMPRESS_LEVEL'] = 5
+Compress(app)
 
 EMAIL_REGEX = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 ALLOWED_AVATAR_EXTS = {'.jpg', '.jpeg', '.png', '.webp'}
 EVENT_IMAGE_MIME = {'.jpg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif'}
 MAX_EVENT_IMAGE_BYTES = 8 * 1024 * 1024   # 8 MB per event photo
 MAX_EVENT_IMAGES = 20                      # photos per Events post
+AUTH_CACHE_SECONDS = 30                    # how long a verified staff session is trusted for reads
+PG_POOL_MAX = 6                            # PostgreSQL connections per Gunicorn worker
+PG_POOL_WAIT_SECONDS = 30                  # how long a request waits for a free connection
 
 # -------------------------------------------------------------
 # Default Seed Data for Notices, Programs & Site Content
@@ -172,17 +174,15 @@ DEFAULT_SITE_CONTENT = {
 
 
 # -------------------------------------------------------------
-# 1. Persistent Database Layer (PostgreSQL in production, SQLite for local dev)
+# 1. Persistent Database Layer (Pooled PostgreSQL in prod, SQLite for local dev)
 # -------------------------------------------------------------
 log = logging.getLogger("sgi")
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
-if DATABASE_URL.startswith("postgres://"):          # some hosts still hand out the legacy scheme
+if DATABASE_URL.startswith("postgres://"):
     DATABASE_URL = "postgresql://" + DATABASE_URL[len("postgres://"):]
 USE_PG = DATABASE_URL.startswith("postgresql://")
 
-# Session-signing key: never hardcoded. Required (32+ chars) in production; a
-# throwaway random key is generated for local SQLite development only.
 SECRET_KEY = os.environ.get("SECRET_KEY", "").strip()
 if USE_PG or os.environ.get("REQUIRE_PERSISTENT_DB", "").strip() == "1":
     if len(SECRET_KEY) < 32:
@@ -194,6 +194,7 @@ app.secret_key = SECRET_KEY or secrets.token_hex(32)
 
 if USE_PG:
     import psycopg2
+    from psycopg2 import pool as pg_pool_mod
     DBIntegrityError = psycopg2.IntegrityError
 else:
     DBIntegrityError = sqlite3.IntegrityError
@@ -205,14 +206,43 @@ else:
     log.warning("Using LOCAL SQLite file (%s). This is NOT persistent on hosts with an "
                 "ephemeral disk (Render/Heroku/Railway/Vercel...). Set DATABASE_URL.", DB_NAME)
 
-# Tables whose INSERTs should report the new row id (emulates sqlite's cursor.lastrowid on Postgres)
 _AUTOID_TABLES = {"users", "leads", "notices", "programs", "events"}
 _INSERT_RE = re.compile(r"^\s*INSERT\s+(?:OR\s+IGNORE\s+)?INTO\s+(\w+)", re.IGNORECASE)
+
+# Thread-safe PostgreSQL connection pool (reuses open SSL sockets across requests)
+_pg_pool = None
+_pg_pool_lock = threading.Lock()
+# ThreadedConnectionPool raises immediately when exhausted; this makes callers wait instead.
+_pg_slots = threading.BoundedSemaphore(PG_POOL_MAX)
+
+
+def _get_pg_pool():
+    global _pg_pool
+    if _pg_pool is None:
+        with _pg_pool_lock:
+            if _pg_pool is None:
+                new_pool = pg_pool_mod.ThreadedConnectionPool(
+                    minconn=1,
+                    maxconn=PG_POOL_MAX,
+                    dsn=DATABASE_URL,
+                    connect_timeout=15,
+                    options="-c timezone=UTC",
+                    keepalives=1,
+                    keepalives_idle=30,
+                    keepalives_interval=10,
+                    keepalives_count=5,
+                )
+                # psycopg2 closes a returned connection once `minconn` are already idle.
+                # Raising it AFTER construction still opens only 1 socket at startup, but
+                # keeps up to maxconn sockets open for reuse by parallel requests.
+                new_pool.minconn = PG_POOL_MAX
+                _pg_pool = new_pool
+    return _pg_pool
 
 
 def _normalize_value(v):
     if isinstance(v, datetime):
-        return v.strftime("%Y-%m-%d %H:%M:%S")      # same text format SQLite produced
+        return v.strftime("%Y-%m-%d %H:%M:%S")
     if isinstance(v, memoryview):
         return bytes(v)
     return v
@@ -237,7 +267,7 @@ class _Cursor:
         ignore = bool(re.match(r"^\s*INSERT\s+OR\s+IGNORE", stripped, re.IGNORECASE))
         sql = re.sub(r"INSERT\s+OR\s+IGNORE\s+INTO", "INSERT INTO", sql, flags=re.IGNORECASE)
         sql = sql.replace("%", "%%").replace("?", "%s")
-        sql = re.sub(r"\bLIKE\b", "ILIKE", sql)          # SQLite LIKE is case-insensitive
+        sql = re.sub(r"\bLIKE\b", "ILIKE", sql)
         sql = sql.rstrip().rstrip(";")
         if ignore:
             sql += " ON CONFLICT DO NOTHING"
@@ -287,8 +317,9 @@ class _Cursor:
 
 
 class _Connection:
-    def __init__(self, raw):
+    def __init__(self, raw, from_pool=None):
         self._raw = raw
+        self._pool = from_pool
 
     def cursor(self):
         return _Cursor(self._raw.cursor())
@@ -303,21 +334,65 @@ class _Connection:
         self._raw.rollback()
 
     def close(self):
-        try:
-            self._raw.close()
-        except Exception:
-            pass
+        if self._raw is None:
+            return
+        raw, pool_ref = self._raw, self._pool
+        self._raw = None
+        if pool_ref is not None:
+            try:
+                if raw.closed:
+                    pool_ref.putconn(raw, close=True)
+                else:
+                    # Clean up any open transaction before returning to pool
+                    raw.rollback()
+                    pool_ref.putconn(raw)
+            except Exception:
+                try:
+                    pool_ref.putconn(raw, close=True)
+                except Exception:
+                    pass
+            finally:
+                _pg_slots.release()
+        else:
+            try:
+                raw.close()
+            except Exception:
+                pass
+
+
+def _is_alive(raw):
+    """SELECT 1 liveness check. Autocommit makes it ONE round trip (no BEGIN / ROLLBACK)."""
+    try:
+        if raw.closed:
+            return False
+        raw.autocommit = True
+        with raw.cursor() as cur:
+            cur.execute("SELECT 1")
+        raw.autocommit = False
+        return True
+    except Exception:
+        return False
 
 
 def get_db():
+    """Returns a connection; always call .close() on it (pooled PostgreSQL sockets stay open)."""
     if USE_PG:
-        raw = psycopg2.connect(
-            DATABASE_URL,
-            connect_timeout=15,
-            options="-c timezone=UTC",
-            keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=5,
-        )
-        return _Connection(raw)
+        if not _pg_slots.acquire(timeout=PG_POOL_WAIT_SECONDS):
+            raise RuntimeError("Timed out waiting for a free database connection.")
+        try:
+            p = _get_pg_pool()
+            # After an idle period every pooled socket may be dead, so keep discarding
+            # until one answers (the last attempt is then a brand-new connection).
+            for _ in range(PG_POOL_MAX + 1):
+                raw = p.getconn()
+                if _is_alive(raw):
+                    return _Connection(raw, from_pool=p)
+                p.putconn(raw, close=True)
+            raise psycopg2.OperationalError("Could not obtain a live database connection.")
+        except BaseException:
+            _pg_slots.release()
+            raise
+
     raw = sqlite3.connect(DB_NAME, timeout=15.0)
     raw.execute("PRAGMA busy_timeout=5000;")
     return _Connection(raw)
@@ -428,11 +503,6 @@ _SCHEMA_SQLITE = [
 
 
 def _seed_once(cursor, flag, table, seed_fn):
-    """Seed hardcoded defaults ONLY on the very first launch of an empty store.
-
-    A flag row in app_meta remembers that seeding happened, so if an admin later
-    deletes every notice/program on purpose, a restart will NOT bring the defaults back.
-    """
     cursor.execute("SELECT value FROM app_meta WHERE key = ?", (flag,))
     if cursor.fetchone():
         return
@@ -447,7 +517,6 @@ def init_db():
     try:
         cursor = conn.cursor()
         if USE_PG:
-            # Serialises first-time setup when several gunicorn workers boot at once.
             cursor.execute("SELECT pg_advisory_xact_lock(727274001)")
         else:
             conn._raw.execute("PRAGMA journal_mode=WAL;")
@@ -456,8 +525,6 @@ def init_db():
             cursor.execute(stmt)
 
         if not USE_PG:
-            # Safe migrations for databases created by older versions (SQLite only;
-            # a fresh Postgres schema already has every column).
             cursor.execute("PRAGMA table_info(users)")
             user_cols = {row[1] for row in cursor.fetchall()}
             if 'avatar_url' not in user_cols:
@@ -511,14 +578,12 @@ def init_db():
         _seed_once(cursor, "seeded_notices", "notices", seed_notices)
         _seed_once(cursor, "seeded_programs", "programs", seed_programs)
 
-        # Add any site_content keys that don't exist yet. NEVER overwrites a saved value.
         for k, v in DEFAULT_SITE_CONTENT.items():
             cursor.execute("""
                 INSERT OR IGNORE INTO site_content (key, value, updated_by)
                 VALUES (?, ?, 'System Seed')
             """, (k, v))
 
-        # One-time import of any legacy files that were previously stored on local disk.
         for folder, kind in ((UPLOAD_NOTICES_DIR, "notice"), (UPLOAD_AVATARS_DIR, "avatar")):
             try:
                 for fname in os.listdir(folder):
@@ -560,7 +625,6 @@ def categorize_program(program_name, department_hint=""):
 
 
 def save_notice_pdf(file_storage):
-    """Validates an uploaded PDF and stores it in the database. Returns (pdf_url, original_filename)."""
     original_name = (file_storage.filename or "").strip()
     if not original_name:
         return None, None
@@ -578,7 +642,6 @@ def save_notice_pdf(file_storage):
 
 
 def remove_notice_pdf_file(pdf_url):
-    """Removes a previously uploaded notice PDF (database copy + any legacy disk copy)."""
     if not pdf_url or not pdf_url.startswith("/uploads/notices/"):
         return
     filename = os.path.basename(pdf_url.split("?")[0])
@@ -592,11 +655,9 @@ def remove_notice_pdf_file(pdf_url):
 
 
 def save_avatar_image(file_storage, user_id_hint="staff"):
-    """Validates a staff avatar image (JPG/PNG/WebP) and stores it in the database."""
     original_name = (file_storage.filename or "avatar.png").strip()
     ext = os.path.splitext(original_name)[1].lower()
     if ext not in ALLOWED_AVATAR_EXTS:
-        # Check mimetype fallback for cropped canvas blobs
         mimetype = (file_storage.mimetype or "").lower()
         if "png" in mimetype:
             ext = ".png"
@@ -617,7 +678,6 @@ def save_avatar_image(file_storage, user_id_hint="staff"):
 
 
 def remove_avatar_file(avatar_url):
-    """Removes a previously uploaded avatar (database copy + any legacy disk copy)."""
     if not avatar_url or not avatar_url.startswith("/uploads/avatars/"):
         return
     filename = os.path.basename(avatar_url.split("?")[0])
@@ -635,7 +695,6 @@ EVENT_COLUMNS = "id, title, caption, event_date, image_url, is_active, created_b
 
 
 def _parse_event_images(images_json, cover_url):
-    """Returns the post's photo list. Older single-image posts (no images_json) fall back to [image_url]."""
     try:
         imgs = json.loads(images_json) if images_json else []
     except (TypeError, ValueError):
@@ -661,8 +720,10 @@ def row_to_event_dict(r):
     }
 
 
-def fetch_events(active_only=True, limit=None):
-    conn = get_db()
+def fetch_events(active_only=True, limit=None, conn=None):
+    own_conn = conn is None
+    if own_conn:
+        conn = get_db()
     try:
         cursor = conn.cursor()
         sql = f"SELECT {EVENT_COLUMNS} FROM events"
@@ -674,11 +735,11 @@ def fetch_events(active_only=True, limit=None):
         cursor.execute(sql)
         return [row_to_event_dict(r) for r in cursor.fetchall()]
     finally:
-        conn.close()
+        if own_conn:
+            conn.close()
 
 
 def _sniff_image_ext(data):
-    """Detects the real image type from the file's first bytes (never trusts the filename)."""
     if data[:3] == b'\xff\xd8\xff':
         return '.jpg'
     if data[:8] == b'\x89PNG\r\n\x1a\n':
@@ -691,7 +752,6 @@ def _sniff_image_ext(data):
 
 
 def save_event_image(file_storage):
-    """Validates an Events photo (JPG/PNG/WebP/GIF, max 8 MB) and stores it in the database."""
     original_name = (file_storage.filename or "").strip()
     if not original_name:
         return None
@@ -709,14 +769,12 @@ def save_event_image(file_storage):
 
 
 def remove_event_image_file(image_url):
-    """Removes an event photo from the database (no legacy disk copy ever existed)."""
     if not image_url or not image_url.startswith("/uploads/events/"):
         return
     delete_file(os.path.basename(image_url.split("?")[0]))
 
 
 def _clean_event_date(raw):
-    """Accepts YYYY-MM-DD (from <input type=date>); blank means today."""
     value = (raw or "").strip()
     if not value:
         return datetime.now().strftime('%Y-%m-%d')
@@ -760,22 +818,169 @@ def row_to_program_dict(r):
     }
 
 
-def fetch_site_content_dict():
+def fetch_site_content_dict(conn=None):
     content = dict(DEFAULT_SITE_CONTENT)
-    conn = get_db()
+    own_conn = conn is None
+    if own_conn:
+        conn = get_db()
     try:
         cursor = conn.cursor()
         cursor.execute("SELECT key, value FROM site_content")
         for k, v in cursor.fetchall():
             content[k] = v
     finally:
-        conn.close()
+        if own_conn:
+            conn.close()
     return content
+
+
+# ---- Shared read queries: each takes an open cursor, so callers can reuse ONE connection ----
+NOTICE_COLUMNS = ("id, category, category_label, title, date, ref_no, authority, badge, badge_class, "
+                  "summary, details, pdf_url, pdf_filename, is_active, created_by, created_at")
+
+
+def query_notices(cursor, active_only=False):
+    where = "WHERE is_active = 1" if active_only else ""
+    cursor.execute(f"SELECT {NOTICE_COLUMNS} FROM notices {where} ORDER BY id DESC")
+    return [row_to_notice_dict(r) for r in cursor.fetchall()]
+
+
+def query_programs(cursor, active_only=False):
+    where = "WHERE is_active = 1" if active_only else ""
+    cursor.execute(f"""
+        SELECT id, category, code, title, description, eligibility, is_active, display_order
+        FROM programs {where}
+        ORDER BY display_order ASC, id ASC
+    """)
+    return [row_to_program_dict(r) for r in cursor.fetchall()]
+
+
+def query_profile(cursor, user_id):
+    """Returns the profile dict plus 'is_active', or None if the user no longer exists."""
+    cursor.execute(
+        "SELECT id, full_name, username, role, department, COALESCE(avatar_url, ''), is_active "
+        "FROM users WHERE id = ?",
+        (user_id,)
+    )
+    r = cursor.fetchone()
+    if not r:
+        return None
+    return {
+        "id": r[0],
+        "name": r[1],
+        "username": r[2],
+        "role": r[3],
+        "department": r[4],
+        "avatar_url": r[5] or "",
+        "is_active": r[6],
+        "session_time": session.get('login_time', datetime.now().strftime('%d %b %Y, %I:%M %p'))
+    }
+
+
+def query_leads(cursor, user_dept, requested_branch=''):
+    """Department staff only ever see their own branch; 'All' staff may filter by branch."""
+    base_select = """
+        SELECT id, full_name, phone, email, city, program, branch, inquiry_type, status, last_contacted_by, counselor_notes, timestamp
+        FROM leads
+    """
+    branch = None
+    if user_dept != 'All':
+        branch = user_dept
+    elif requested_branch and requested_branch.lower() != 'all':
+        branch = requested_branch
+
+    if branch is None:
+        cursor.execute(f"{base_select} ORDER BY timestamp DESC")
+    else:
+        cursor.execute(f"{base_select} WHERE branch LIKE ? ORDER BY timestamp DESC", (f"%{branch}%",))
+
+    leads = [
+        {
+            "id": r[0],
+            "name": r[1],
+            "phone": r[2],
+            "email": r[3] or "—",
+            "city": r[4] or "—",
+            "program": r[5],
+            "branch": r[6],
+            "inquiry_type": r[7] or "Admission Application",
+            "status": r[8] or "New Inquiry",
+            "last_contacted_by": r[9] or "Unassigned",
+            "notes": r[10] or "",
+            "timestamp": r[11]
+        }
+        for r in cursor.fetchall()
+    ]
+    return {"leads": leads, "count": len(leads)}
+
+
+def query_stats(cursor, user_dept):
+    cursor.execute("""
+        SELECT
+            COUNT(*),
+            COALESCE(SUM(CASE WHEN branch = 'Engineering' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN branch = 'Pharmacy' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN branch = 'Nursing' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN branch = 'Management & IT' THEN 1 ELSE 0 END), 0)
+        FROM leads
+    """)
+    total, engineering, pharmacy, nursing, management = cursor.fetchone()
+    return {
+        "total": total,
+        "engineering": engineering,
+        "pharmacy": pharmacy,
+        "nursing": nursing,
+        "management": management,
+        "user_department": user_dept
+    }
+
+
+def query_staff(cursor):
+    cursor.execute("""
+        SELECT id, username, full_name, role, department, COALESCE(avatar_url, ''), is_active, created_at
+        FROM users
+        ORDER BY created_at DESC
+    """)
+    return [
+        {
+            "id": r[0],
+            "username": r[1],
+            "full_name": r[2],
+            "role": r[3],
+            "department": r[4],
+            "avatar_url": r[5] or "",
+            "is_active": bool(r[6]),
+            "created_at": r[7]
+        }
+        for r in cursor.fetchall()
+    ]
+
+
+def json_boot_script(element_id, data):
+    """Serialises data into an inert <script type="application/json"> tag that is safe inside HTML."""
+    payload = json.dumps(data, ensure_ascii=False)
+    payload = payload.replace('<', '\\u003c').replace('>', '\\u003e').replace('&', '\\u0026')
+    return f'<script id="{element_id}" type="application/json">{payload}</script>'
 
 
 # -------------------------------------------------------------
 # 2. Authentication Guards (Live DB Enforcement)
 # -------------------------------------------------------------
+def _cache_auth(is_active, role, department, full_name):
+    session['is_active'] = is_active
+    session['role'] = role
+    session['department'] = department
+    session['full_name'] = full_name
+    session['_auth_checked_at'] = time.time()
+
+
+def _reject_disabled_account():
+    session.clear()
+    if request.path.startswith('/api/'):
+        return jsonify({"error": "Account disabled or removed."}), 401
+    return redirect(url_for('admin_login'))
+
+
 def login_required(f):
     @wraps(f)
     def decorated_function(*args, **kwargs):
@@ -784,6 +989,17 @@ def login_required(f):
             if request.path.startswith('/api/'):
                 return jsonify({"error": "Unauthorized"}), 401
             return redirect(url_for('admin_login'))
+
+        # Reads may reuse a check made in the last 30 s. Anything that changes data
+        # (POST / PUT / DELETE) is ALWAYS verified against the database.
+        checked_at = session.get('_auth_checked_at')
+        if (
+            request.method in ('GET', 'HEAD')
+            and session.get('is_active')
+            and checked_at is not None
+            and 0 <= time.time() - checked_at < AUTH_CACHE_SECONDS
+        ):
+            return f(*args, **kwargs)
 
         conn = get_db()
         try:
@@ -794,14 +1010,9 @@ def login_required(f):
             conn.close()
 
         if not row or row[0] == 0:
-            session.clear()
-            if request.path.startswith('/api/'):
-                return jsonify({"error": "Account disabled or removed."}), 401
-            return redirect(url_for('admin_login'))
+            return _reject_disabled_account()
 
-        session['role'] = row[1]
-        session['department'] = row[2]
-        session['full_name'] = row[3]
+        _cache_auth(*row)
         return f(*args, **kwargs)
     return decorated_function
 
@@ -856,16 +1067,14 @@ def serve_index():
     with open(os.path.join(BASE_DIR, 'index.html'), 'r', encoding='utf-8') as fh:
         html = fh.read()
     try:
-        payload = json.dumps(build_public_payload(), ensure_ascii=False)
-        payload = payload.replace('<', '\\u003c').replace('>', '\\u003e').replace('&', '\\u0026')
-        boot = f'<script id="sgi-boot" type="application/json">{payload}</script>'
+        boot = json_boot_script('sgi-boot', build_public_payload())
         html = html.replace('</head>', boot + '\n</head>', 1)
     except Exception:
         log.exception("could not embed boot payload; serving plain page")
     return Response(html, mimetype='text/html')
 
 
-ONE_YEAR = 31536000  # upload filenames are unique per upload, so they are safe to cache forever
+ONE_YEAR = 31536000
 
 
 def _serve_stored_file(filename, legacy_dir, default_mime, as_download=False, download_name=None):
@@ -880,7 +1089,7 @@ def _serve_stored_file(filename, legacy_dir, default_mime, as_download=False, do
             download_name=(download_name or safe_name) if as_download else None,
             max_age=ONE_YEAR,
         )
-    legacy_path = os.path.join(legacy_dir, safe_name)       # pre-migration files still on disk
+    legacy_path = os.path.join(legacy_dir, safe_name)
     if os.path.isfile(legacy_path):
         return send_from_directory(legacy_dir, safe_name, as_attachment=as_download,
                                    download_name=download_name if as_download else None)
@@ -930,7 +1139,7 @@ def healthz():
         finally:
             conn.close()
         return jsonify({"status": "ok", "database": "postgresql" if USE_PG else "sqlite"})
-    except Exception as exc:
+    except Exception:
         log.exception("health check failed")
         return jsonify({"status": "error", "database": "unreachable"}), 503
 
@@ -1021,38 +1230,19 @@ def handle_contact_routing():
 def get_live_notices():
     conn = get_db()
     try:
-        cursor = conn.cursor()
-        cursor.execute("""
-            SELECT id, category, category_label, title, date, ref_no, authority, badge, badge_class, summary, details, pdf_url, pdf_filename, is_active, created_by, created_at
-            FROM notices
-            WHERE is_active = 1
-            ORDER BY id DESC
-        """)
-        notices = [row_to_notice_dict(r) for r in cursor.fetchall()]
+        notices = query_notices(conn.cursor(), active_only=True)
     finally:
         conn.close()
     return jsonify({"notices": notices})
 
 
 def build_public_payload():
+    """Fetches all public homepage data using ONE single database connection."""
     conn = get_db()
     try:
         cursor = conn.cursor()
-        cursor.execute("""
-            SELECT id, category, category_label, title, date, ref_no, authority, badge, badge_class, summary, details, pdf_url, pdf_filename, is_active, created_by, created_at
-            FROM notices
-            WHERE is_active = 1
-            ORDER BY id DESC
-        """)
-        notices = [row_to_notice_dict(r) for r in cursor.fetchall()]
-
-        cursor.execute("""
-            SELECT id, category, code, title, description, eligibility, is_active, display_order
-            FROM programs
-            WHERE is_active = 1
-            ORDER BY display_order ASC, id ASC
-        """)
-        programs = [row_to_program_dict(r) for r in cursor.fetchall()]
+        notices = query_notices(cursor, active_only=True)
+        programs = query_programs(cursor, active_only=True)
 
         cursor.execute("""
             SELECT id, full_name, role, department, COALESCE(avatar_url, '')
@@ -1076,16 +1266,18 @@ def build_public_payload():
             }
             for r in cursor.fetchall()
         ]
+
+        site_content = fetch_site_content_dict(conn=conn)
+        events = fetch_events(active_only=True, limit=60, conn=conn)
     finally:
         conn.close()
 
-    site_content = fetch_site_content_dict()
     return {
         "notices": notices,
         "programs": programs,
         "site_content": site_content,
         "staff_profiles": staff_profiles,
-        "events": fetch_events(active_only=True, limit=60)
+        "events": events
     }
 
 
@@ -1290,9 +1482,7 @@ def admin_login():
 
             session['user_id'] = user[0]
             session['username'] = user[1]
-            session['full_name'] = user[3]
-            session['role'] = user[4]
-            session['department'] = user[5]
+            _cache_auth(user[6], user[4], user[5], user[3])
             session['login_time'] = datetime.now().strftime('%d %b %Y, %I:%M %p')
 
             return SUCCESS_REDIRECT_SCRIPT
@@ -1319,11 +1509,50 @@ def redirect_admin_html():
     return redirect('/admin')
 
 
+def build_admin_boot_payload():
+    """Everything admin.html needs on first load, fetched over ONE database connection.
+    Each entry matches the JSON body of the corresponding GET endpoint.
+    Returns None if the signed-in account has been disabled or removed."""
+    conn = get_db()
+    try:
+        cursor = conn.cursor()
+        profile = query_profile(cursor, session.get('user_id'))
+        if not profile or not profile['is_active']:
+            return None
+        # Permissions come from this fresh row, never from the 30-second cache.
+        _cache_auth(profile.pop('is_active'), profile['role'], profile['department'], profile['name'])
+        department = profile['department']
+
+        payload = {
+            "profile": profile,
+            "stats": query_stats(cursor, department),
+            "leads": query_leads(cursor, department),
+            "notices": {"notices": query_notices(cursor)},
+            "programs": {"programs": query_programs(cursor)},
+            "content": {"content": fetch_site_content_dict(conn=conn)},
+            "events": {"events": fetch_events(active_only=False, conn=conn)},
+        }
+        if profile['role'] == 'super_admin':
+            payload["staff"] = {"staff": query_staff(cursor)}
+    finally:
+        conn.close()
+    return payload
+
+
 @app.route('/admin', strict_slashes=False)
 @app.route('/admin/', strict_slashes=False)
 @login_required
 def serve_admin():
-    return send_from_directory(BASE_DIR, 'admin.html')
+    with open(os.path.join(BASE_DIR, 'admin.html'), 'r', encoding='utf-8') as fh:
+        html = fh.read()
+    try:
+        payload = build_admin_boot_payload()
+        if payload is None:
+            return _reject_disabled_account()
+        html = html.replace('</head>', json_boot_script('sgi-admin-boot', payload) + '\n</head>', 1)
+    except Exception:
+        log.exception("could not embed admin boot payload; serving plain page")
+    return Response(html, mimetype='text/html')
 
 
 # -------------------------------------------------------------
@@ -1354,30 +1583,17 @@ def admin_storage_status():
 @app.route('/api/admin/profile', methods=['GET'])
 @login_required
 def get_admin_profile():
-    user_id = session.get('user_id')
     conn = get_db()
     try:
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT id, full_name, username, role, department, COALESCE(avatar_url, '') FROM users WHERE id = ?",
-            (user_id,)
-        )
-        row = cursor.fetchone()
+        profile = query_profile(conn.cursor(), session.get('user_id'))
     finally:
         conn.close()
 
-    if not row:
+    if not profile:
         return jsonify({"error": "Unauthorized"}), 401
 
-    return jsonify({
-        "id": row[0],
-        "name": row[1],
-        "username": row[2],
-        "role": row[3],
-        "department": row[4],
-        "avatar_url": row[5] or "",
-        "session_time": session.get('login_time', datetime.now().strftime('%d %b %Y, %I:%M %p'))
-    })
+    profile.pop('is_active')
+    return jsonify(profile)
 
 
 @app.route('/api/admin/profile/avatar', methods=['POST', 'DELETE'])
@@ -1427,47 +1643,10 @@ def get_leads():
 
     conn = get_db()
     try:
-        cursor = conn.cursor()
-        base_select = """
-            SELECT id, full_name, phone, email, city, program, branch, inquiry_type, status, last_contacted_by, counselor_notes, timestamp
-            FROM leads
-        """
-        if user_dept != 'All':
-            cursor.execute(
-                f"{base_select} WHERE branch LIKE ? ORDER BY timestamp DESC",
-                (f"%{user_dept}%",)
-            )
-        else:
-            if requested_branch and requested_branch.lower() != 'all':
-                cursor.execute(
-                    f"{base_select} WHERE branch LIKE ? ORDER BY timestamp DESC",
-                    (f"%{requested_branch}%",)
-                )
-            else:
-                cursor.execute(f"{base_select} ORDER BY timestamp DESC")
-
-        rows = cursor.fetchall()
+        result = query_leads(conn.cursor(), user_dept, requested_branch)
     finally:
         conn.close()
-
-    leads = [
-        {
-            "id": r[0],
-            "name": r[1],
-            "phone": r[2],
-            "email": r[3] or "—",
-            "city": r[4] or "—",
-            "program": r[5],
-            "branch": r[6],
-            "inquiry_type": r[7] or "Admission Application",
-            "status": r[8] or "New Inquiry",
-            "last_contacted_by": r[9] or "Unassigned",
-            "notes": r[10] or "",
-            "timestamp": r[11]
-        }
-        for r in rows
-    ]
-    return jsonify({"leads": leads, "count": len(leads)})
+    return jsonify(result)
 
 
 @app.route('/api/leads/update-status/<int:lead_id>', methods=['POST'])
@@ -1498,28 +1677,10 @@ def get_admin_stats():
 
     conn = get_db()
     try:
-        cursor = conn.cursor()
-        cursor.execute("SELECT COUNT(*) FROM leads")
-        total = cursor.fetchone()[0]
-        cursor.execute("SELECT COUNT(*) FROM leads WHERE branch = 'Engineering'")
-        engineering = cursor.fetchone()[0]
-        cursor.execute("SELECT COUNT(*) FROM leads WHERE branch = 'Pharmacy'")
-        pharmacy = cursor.fetchone()[0]
-        cursor.execute("SELECT COUNT(*) FROM leads WHERE branch = 'Nursing'")
-        nursing = cursor.fetchone()[0]
-        cursor.execute("SELECT COUNT(*) FROM leads WHERE branch = 'Management & IT'")
-        management = cursor.fetchone()[0]
+        stats = query_stats(conn.cursor(), user_dept)
     finally:
         conn.close()
-
-    return jsonify({
-        "total": total,
-        "engineering": engineering,
-        "pharmacy": pharmacy,
-        "nursing": nursing,
-        "management": management,
-        "user_department": user_dept
-    })
+    return jsonify(stats)
 
 
 @app.route('/api/export-leads', methods=['GET'])
@@ -1585,13 +1746,7 @@ def export_leads_csv():
 def admin_list_notices():
     conn = get_db()
     try:
-        cursor = conn.cursor()
-        cursor.execute("""
-            SELECT id, category, category_label, title, date, ref_no, authority, badge, badge_class, summary, details, pdf_url, pdf_filename, is_active, created_by, created_at
-            FROM notices
-            ORDER BY id DESC
-        """)
-        notices = [row_to_notice_dict(r) for r in cursor.fetchall()]
+        notices = query_notices(conn.cursor())
     finally:
         conn.close()
     return jsonify({"notices": notices})
@@ -1741,13 +1896,11 @@ def admin_list_events():
 
 
 def _collect_event_uploads():
-    """All uploaded photos of this request (new 'image_files' field, legacy 'image_file' also accepted)."""
     files = request.files.getlist('image_files') + request.files.getlist('image_file')
     return [f for f in files if f and f.filename]
 
 
 def _save_event_uploads(uploads):
-    """Validates & stores every photo; if any fails, the ones already stored are rolled back."""
     saved = []
     try:
         for f in uploads:
@@ -1842,7 +1995,6 @@ def admin_update_event(event_id):
 
         uploads = _collect_event_uploads() if is_multipart else []
         if 'keep_images' in data or uploads:
-            # keep_images = JSON list of the CURRENT photos to keep, in display order (others are removed)
             if 'keep_images' in data:
                 try:
                     requested = json.loads(data.get('keep_images') or '[]')
@@ -1876,7 +2028,7 @@ def admin_update_event(event_id):
     finally:
         conn.close()
 
-    for url in removed_urls:                      # only after the new photos are safely saved
+    for url in removed_urls:
         remove_event_image_file(url)
     return jsonify({"success": True, "image_url": final_images[0], "images": final_images})
 
@@ -1917,13 +2069,7 @@ def request_too_large(_e):
 def admin_list_programs():
     conn = get_db()
     try:
-        cursor = conn.cursor()
-        cursor.execute("""
-            SELECT id, category, code, title, description, eligibility, is_active, display_order
-            FROM programs
-            ORDER BY display_order ASC, id ASC
-        """)
-        programs = [row_to_program_dict(r) for r in cursor.fetchall()]
+        programs = query_programs(conn.cursor())
     finally:
         conn.close()
     return jsonify({"programs": programs})
@@ -2076,30 +2222,10 @@ def admin_reset_site_content():
 def get_all_staff():
     conn = get_db()
     try:
-        cursor = conn.cursor()
-        cursor.execute("""
-            SELECT id, username, full_name, role, department, COALESCE(avatar_url, ''), is_active, created_at
-            FROM users
-            ORDER BY created_at DESC
-        """)
-        rows = cursor.fetchall()
+        staff = query_staff(conn.cursor())
     finally:
         conn.close()
-
-    staff_list = [
-        {
-            "id": r[0],
-            "username": r[1],
-            "full_name": r[2],
-            "role": r[3],
-            "department": r[4],
-            "avatar_url": r[5] or "",
-            "is_active": bool(r[6]),
-            "created_at": r[7]
-        }
-        for r in rows
-    ]
-    return jsonify({"staff": staff_list})
+    return jsonify({"staff": staff})
 
 
 @app.route('/api/admin/staff/create', methods=['POST'])
